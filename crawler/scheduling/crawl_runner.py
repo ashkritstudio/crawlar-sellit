@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import random
+import threading
+import time
+from collections import defaultdict
+from typing import Any, Callable, Optional
+
+from bson import ObjectId
+
+from browser.browser_manager import BrowserSession
+from competitors.cashify_adapter import CashifyAdapter
+from config import CrawlerConfig
+from database.catalogue_repo import MongoCatalogueRepository
+from database.mongo_price_repo import MongoPriceRepository
+from discovery.catalogue_discoverer import CatalogueDiscoverer
+from extraction.price_extractor import CashifyPriceExtractor
+from logger import StructuredLogger
+from scheduling.job_coordinator import MongoJobCoordinator
+
+
+class CashifyCrawlRunner:
+    """
+    Executes a single claimed `crawl_jobs` run across all active Cashify catalogue
+    combinations using visible UI navigation (Homepage -> Sell Phone -> Brand ->
+    Model -> Storage -> Extract Up To price).
+
+    Supports:
+      - Safe resume from `crawl_checkpoints` (skips already completed `variantKey`s)
+      - Cooperative pause/cancel & worker shutdown handling between variants
+      - Automatic discovery if the `catalogue` collection is empty (`auto_discover_on_empty`)
+      - Safe price preservation on FAILED / UNAVAILABLE / EXTRA_QUESTION_STOPPED
+    """
+
+    def __init__(
+        self,
+        config: CrawlerConfig,
+        logger: StructuredLogger,
+        price_repo: MongoPriceRepository,
+        coordinator: MongoJobCoordinator,
+        stop_event: Optional[threading.Event] = None,
+        catalogue_loader: Optional[Callable[[str, Optional[str]], list[dict[str, Any]]]] = None,
+        session_runner: Optional[
+            Callable[[dict[str, Any], list[dict[str, Any]], set[str]], str]
+        ] = None,
+    ) -> None:
+        self.config = config
+        self.logger = logger
+        self.price_repo = price_repo
+        self.coordinator = coordinator
+        self.stop_event = stop_event or threading.Event()
+        self._catalogue_loader = catalogue_loader
+        self._session_runner = session_runner
+
+    def _human_delay(self) -> None:
+        low = self.config.action_delay_min_ms
+        high = self.config.action_delay_max_ms
+        if high <= 0:
+            return
+        time.sleep(random.randint(low, high) / 1000.0)
+
+    def _load_active_catalogue(
+        self, competitor: str, brand_filter: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        if self._catalogue_loader is not None:
+            return self._catalogue_loader(competitor, brand_filter)
+
+        catalogue_col = self.price_repo.db["catalogue"]
+        query: dict[str, Any] = {"competitor": competitor, "active": True}
+        if brand_filter:
+            query["brand"] = brand_filter.strip()
+
+        items = list(
+            catalogue_col.find(query).sort(
+                [("brand", 1), ("model", 1), ("storageGb", 1), ("storage", 1)]
+            )
+        )
+        if items:
+            return items
+
+        if not self.config.auto_discover_on_empty:
+            return []
+
+        self.logger.info(
+            "Active Cashify catalogue is empty; running initial UI discovery",
+            competitor=competitor,
+            brand_filter=brand_filter,
+        )
+        cat_repo = MongoCatalogueRepository(
+            uri=self.config.mongodb_uri or "",
+            db_name=self.config.mongodb_db_name,
+            logger=self.logger,
+        )
+        try:
+            with BrowserSession(
+                config=self.config,
+                logger=self.logger,
+                session_name="auto_discover_catalogue",
+            ) as page:
+                adapter = CashifyAdapter(
+                    page=page,
+                    config=self.config,
+                    logger=self.logger,
+                    capture_step_screenshots=False,
+                )
+                discoverer = CatalogueDiscoverer(
+                    adapter=adapter,
+                    repo=cat_repo,
+                    config=self.config,
+                    logger=self.logger,
+                )
+                discoverer.run(target_brand=brand_filter, resume=True)
+        finally:
+            cat_repo.close()
+
+        return list(
+            catalogue_col.find(query).sort(
+                [("brand", 1), ("model", 1), ("storageGb", 1), ("storage", 1)]
+            )
+        )
+
+    def _check_interrupt(self, job_id: ObjectId, competitor: str) -> Optional[str]:
+        """Returns 'PAUSE' or 'CANCEL' if execution should stop gracefully before next item."""
+        if self.stop_event.is_set():
+            # On worker SIGTERM/SIGINT, keep job status as RUNNING (or release lease) so
+            # restarted worker automatically picks up incomplete work from checkpoint!
+            return "WORKER_SHUTDOWN"
+        signal = self.coordinator.poll_control_signal(job_id)
+        if signal in {"PAUSE", "CANCEL"}:
+            return signal
+        self.coordinator.renew_worker_lease(competitor, job_id)
+        return None
+
+    def _execute_playwright_crawl(
+        self,
+        job: dict[str, Any],
+        items: list[dict[str, Any]],
+        completed_keys: set[str],
+    ) -> str:
+        job_id: ObjectId = job["_id"]
+        competitor: str = job["competitor"]
+        total_phones = len(items)
+
+        # Group remaining items by brand -> model -> [variants]
+        grouped: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+        for item in items:
+            v_key = item["variantKey"]
+            if v_key in completed_keys:
+                continue
+            grouped[item["brand"]][item["model"]].append(item)
+
+        if not grouped:
+            return "COMPLETED"
+
+        with BrowserSession(
+            config=self.config,
+            logger=self.logger,
+            session_name=f"crawl_job_{str(job_id)}",
+        ) as page:
+            adapter = CashifyAdapter(
+                page=page,
+                config=self.config,
+                logger=self.logger,
+                capture_step_screenshots=False,
+            )
+            extractor = CashifyPriceExtractor(config=self.config, logger=self.logger)
+
+            adapter.open_homepage()
+            self._human_delay()
+            adapter.open_sell_phone()
+            discovered_brands = adapter.discover_brands()
+            brand_option_map = {b.name.strip().lower(): b for b in discovered_brands}
+
+            brand_names = list(grouped.keys())
+            for b_idx, brand_name in enumerate(brand_names):
+                interrupt = self._check_interrupt(job_id, competitor)
+                if interrupt:
+                    return interrupt
+
+                brand_opt = brand_option_map.get(brand_name.strip().lower())
+                try:
+                    self._human_delay()
+                    if brand_opt is not None:
+                        adapter.click_brand_option(brand_opt)
+                    else:
+                        brand_opt = adapter.select_brand(brand_name)
+                except Exception as brand_err:
+                    if "Access control detected" in str(brand_err):
+                        raise
+                    # Mark all remaining variants of this brand UNAVAILABLE/FAILED cleanly
+                    for model_name, variants in grouped[brand_name].items():
+                        for v in variants:
+                            self._record_non_success(
+                                job_id=job_id,
+                                competitor=competitor,
+                                item=v,
+                                status="UNAVAILABLE",
+                                error_message=str(brand_err),
+                                total_phones=total_phones,
+                            )
+                    continue
+
+                models_dict = grouped[brand_name]
+                for model_name, variants in models_dict.items():
+                    interrupt = self._check_interrupt(job_id, competitor)
+                    if interrupt:
+                        return interrupt
+
+                    try:
+                        self._human_delay()
+                        model_opt = adapter.select_model(model_name)
+                    except Exception as model_err:
+                        if "Access control detected" in str(model_err):
+                            raise
+                        for v in variants:
+                            self._record_non_success(
+                                job_id=job_id,
+                                competitor=competitor,
+                                item=v,
+                                status="UNAVAILABLE",
+                                error_message=str(model_err),
+                                total_phones=total_phones,
+                            )
+                        try:
+                            adapter.go_back_to_brand(brand_opt)
+                        except Exception:
+                            adapter.open_homepage()
+                            adapter.open_sell_phone()
+                            adapter.click_brand_option(brand_opt)
+                        continue
+
+                    for v_idx, variant in enumerate(variants):
+                        interrupt = self._check_interrupt(job_id, competitor)
+                        if interrupt:
+                            return interrupt
+
+                        v_key = variant["variantKey"]
+                        storage_display = variant["storage"]
+                        variant_selector = variant.get("rawVariantLabel") or storage_display
+
+                        self.coordinator.update_current_item(
+                            job_id=job_id,
+                            brand=brand_name,
+                            model=model_name,
+                            storage=storage_display,
+                            variant_key=v_key,
+                        )
+
+                        try:
+                            self._human_delay()
+                            adapter.select_storage(variant_selector)
+                            result = extractor.extract(
+                                page=page,
+                                brand=brand_name,
+                                model=model_name,
+                                storage=storage_display,
+                                competitor=competitor,
+                            )
+
+                            status = result["status"]
+                            if status == "SKIPPED_BLOCKED":
+                                raise RuntimeError(
+                                    f"Access control detected during extraction: {result.get('reason')}"
+                                )
+
+                            self.price_repo.save_latest_price(
+                                competitor=competitor,
+                                brand=brand_name,
+                                model=model_name,
+                                storage=storage_display,
+                                status=status,
+                                upto_price=result.get("uptoPrice"),
+                                source_url=result.get("sourceUrl"),
+                                checked_at=result.get("checkedAt"),
+                                crawl_job_id=job_id,
+                                error_message=result.get("reason"),
+                            )
+                            log_level = (
+                                "INFO"
+                                if status == "SUCCESS"
+                                else ("WARN" if status == "EXTRA_QUESTION_STOPPED" else "ERROR")
+                            )
+                            self.price_repo.save_crawl_log(
+                                crawl_job_id=job_id,
+                                competitor=competitor,
+                                level=log_level,
+                                message=(
+                                    f"Extracted {status}"
+                                    + (
+                                        f": ₹{result.get('uptoPrice')}"
+                                        if status == "SUCCESS"
+                                        else f": {result.get('reason')}"
+                                    )
+                                ),
+                                brand=brand_name,
+                                model=model_name,
+                                storage=storage_display,
+                                scan_status=status,
+                                metadata={"sourceUrl": result.get("sourceUrl")},
+                            )
+                            self.coordinator.record_item_completion(
+                                job_id=job_id,
+                                competitor=competitor,
+                                variant_key=v_key,
+                                outcome_status=status,
+                                total_phones=total_phones,
+                            )
+
+                        except Exception as var_err:
+                            if "Access control detected" in str(var_err):
+                                raise
+
+                            outcome = (
+                                "UNAVAILABLE"
+                                if isinstance(var_err, LookupError)
+                                else "FAILED"
+                            )
+                            self._record_non_success(
+                                job_id=job_id,
+                                competitor=competitor,
+                                item=variant,
+                                status=outcome,
+                                error_message=str(var_err),
+                                total_phones=total_phones,
+                            )
+
+                        # Navigate back to model variant page if another variant remains for this model
+                        if v_idx < len(variants) - 1:
+                            try:
+                                adapter.go_back_to_model(model_opt)
+                            except Exception:
+                                adapter.go_back_to_brand(brand_opt)
+                                model_opt = adapter.select_model(model_name)
+
+                    # Return to brand model list before next model
+                    try:
+                        adapter.go_back_to_brand(brand_opt)
+                    except Exception:
+                        adapter.open_homepage()
+                        adapter.open_sell_phone()
+                        adapter.click_brand_option(brand_opt)
+
+                if b_idx < len(brand_names) - 1:
+                    try:
+                        adapter.go_back_to_brands()
+                    except Exception:
+                        adapter.open_homepage()
+                        adapter.open_sell_phone()
+
+        return "COMPLETED"
+
+    def _record_non_success(
+        self,
+        job_id: ObjectId,
+        competitor: str,
+        item: dict[str, Any],
+        status: str,
+        error_message: str,
+        total_phones: int,
+    ) -> None:
+        self.price_repo.save_latest_price(
+            competitor=competitor,
+            brand=item["brand"],
+            model=item["model"],
+            storage=item["storage"],
+            status=status,
+            upto_price=None,
+            source_url=None,
+            crawl_job_id=job_id,
+            error_message=error_message,
+        )
+        self.price_repo.save_crawl_log(
+            crawl_job_id=job_id,
+            competitor=competitor,
+            level="WARN" if status == "UNAVAILABLE" else "ERROR",
+            message=error_message,
+            brand=item["brand"],
+            model=item["model"],
+            storage=item["storage"],
+            scan_status=status,
+        )
+        self.coordinator.record_item_completion(
+            job_id=job_id,
+            competitor=competitor,
+            variant_key=item["variantKey"],
+            outcome_status=status,
+            total_phones=total_phones,
+        )
+
+    def run_job(self, job: dict[str, Any]) -> str:
+        """
+        Executes a claimed `crawl_jobs` document end-to-end and finalizes its status.
+        Returns the resulting terminal/paused state string.
+        """
+        job_id: ObjectId = job["_id"]
+        competitor: str = job["competitor"]
+        brand_filter: Optional[str] = job.get("brandFilter")
+
+        try:
+            items = self._load_active_catalogue(competitor, brand_filter)
+            completed_keys = self.coordinator.get_completed_variant_keys(job_id)
+            self.coordinator.initialize_job_total(
+                job_id=job_id,
+                total_phones=len(items),
+                completed_count=len(completed_keys),
+            )
+
+            if not items:
+                self.coordinator.mark_failed(
+                    job_id,
+                    competitor,
+                    "No active catalogue combinations found to crawl.",
+                )
+                return "FAILED"
+
+            if self._session_runner is not None:
+                outcome = self._session_runner(job, items, completed_keys)
+            else:
+                outcome = self._execute_playwright_crawl(job, items, completed_keys)
+
+            if outcome == "PAUSE":
+                self.coordinator.mark_paused(
+                    job_id, competitor, "Job paused cleanly at checkpoint."
+                )
+                return "PAUSED"
+            if outcome == "CANCEL":
+                self.coordinator.mark_cancelled(
+                    job_id, competitor, "Job cancelled cleanly at checkpoint."
+                )
+                return "CANCELLED"
+            if outcome == "WORKER_SHUTDOWN":
+                # Keep RUNNING so restarting worker reclaims & resumes from checkpoint,
+                # but release lease immediately so restart doesn't have to wait for TTL.
+                self.price_repo.save_crawl_log(
+                    crawl_job_id=job_id,
+                    competitor=competitor,
+                    level="WARN",
+                    message="Worker received shutdown signal; releasing lease for safe resume on restart.",
+                )
+                self.coordinator.release_worker_lease(competitor)
+                return "INTERRUPTED_FOR_RESUME"
+
+            self.coordinator.mark_completed(job_id, competitor)
+            return "COMPLETED"
+
+        except Exception as err:
+            msg = str(err)
+            if "Access control detected" in msg:
+                self.coordinator.mark_aborted_blocked(job_id, competitor, msg)
+                return "ABORTED_BLOCKED"
+
+            self.logger.error(
+                "Crawl job failed with unhandled exception",
+                job_id=str(job_id),
+                error=msg,
+                exc_info=True,
+            )
+            self.coordinator.mark_failed(job_id, competitor, msg)
+            return "FAILED"
