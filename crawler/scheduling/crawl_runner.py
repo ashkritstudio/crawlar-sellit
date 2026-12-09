@@ -358,6 +358,15 @@ class CashifyCrawlRunner:
         storage_display = item["storage"]
         v_key = item["variantKey"]
         status = result["status"]
+        if status not in {"SUCCESS", "SKIPPED_BLOCKED"}:
+            self.logger.warning(
+                "No price for this size",
+                brand=item["brand"],
+                model=item["model"],
+                storage=item["storage"],
+                status=status,
+                error=str(result.get("reason") or "")[:300],
+            )
         if status == "SKIPPED_BLOCKED":
             raise RuntimeError(
                 f"Access control detected during extraction: {result.get('reason')}"
@@ -446,11 +455,8 @@ class CashifyCrawlRunner:
             )
             extractor = CashifyPriceExtractor(config=self.config, logger=self.logger)
 
-            for item in todo:
-                interrupt = self._check_interrupt(job_id, competitor)
-                if interrupt:
-                    return interrupt
-
+            def attempt(item: dict[str, Any], last_try: bool) -> bool:
+                """True when the size is finished (saved); False to try it again later."""
                 self.coordinator.update_current_item(
                     job_id=job_id,
                     brand=item["brand"],
@@ -471,10 +477,15 @@ class CashifyCrawlRunner:
                         storage=item["storage"],
                         competitor=competitor,
                     )
+                    if result["status"] == "FAILED" and not last_try:
+                        return False  # e.g. the price did not show in time: once more at the end
                     self._save_result(job_id, competitor, item, result, total_phones)
+                    return True
                 except Exception as err:
                     if "Access control detected" in str(err):
                         raise
+                    if not isinstance(err, LookupError) and not last_try:
+                        return False  # e.g. a page timeout: once more at the end
                     self._record_non_success(
                         job_id=job_id,
                         competitor=competitor,
@@ -483,6 +494,23 @@ class CashifyCrawlRunner:
                         error_message=str(err),
                         total_phones=total_phones,
                     )
+                    return True
+
+            again: list[dict[str, Any]] = []
+            for item in todo:
+                interrupt = self._check_interrupt(job_id, competitor)
+                if interrupt:
+                    return interrupt
+                if not attempt(item, last_try=False):
+                    again.append(item)
+
+            if again:
+                self.logger.info("Trying the sizes that failed once more", sizes=len(again))
+            for item in again:
+                interrupt = self._check_interrupt(job_id, competitor)
+                if interrupt:
+                    return interrupt
+                attempt(item, last_try=True)
 
         return "COMPLETED"
 
@@ -495,6 +523,14 @@ class CashifyCrawlRunner:
         error_message: str,
         total_phones: int,
     ) -> None:
+        self.logger.warning(
+            "No price for this size",
+            brand=item["brand"],
+            model=item["model"],
+            storage=item["storage"],
+            status=status,
+            error=(error_message or "")[:300],
+        )
         self.price_repo.save_latest_price(
             competitor=competitor,
             brand=item["brand"],

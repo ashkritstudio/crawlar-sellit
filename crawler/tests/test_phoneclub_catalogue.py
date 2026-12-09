@@ -103,3 +103,14 @@ def test_phoneclub_models_become_crawl_items():
     assert first["pageHref"] == f"{P}apple-iphone-13-4-gb-128-gb"
     # 512 GB has no size page: falls back to the model page and picks the size there
     assert second["pageKind"] == "model" and second["rawVariantLabel"] == "512GB"
+
+
+def test_phones_cashify_names_differently():
+    s = CashifySitemap(fetch=lambda url: "")
+    s.add_paths([
+        f"{P}apple-iphone-se-2-gb-64-gb",   # iPhone SE 1st generation
+        f"{P}apple-iphone-se-3-gb-64-gb",   # iPhone SE 2020
+        f"{P}apple-iphone-air-12-gb-256-gb",
+    ])
+    assert s.resolve("Apple", "iPhone SE 2020", 64).href == f"{P}apple-iphone-se-3-gb-64-gb"
+    assert s.resolve("Apple", "iPhone 17 Air", 256).href == f"{P}apple-iphone-air-12-gb-256-gb"

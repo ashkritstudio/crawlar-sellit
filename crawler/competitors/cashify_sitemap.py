@@ -37,6 +37,15 @@ BRAND_ALIASES = {
     "iqoo": ["vivo"],
 }
 
+# Phones Cashify names differently (checked against the page titles):
+#   Phone Club "<brand> <model>" slug -> (Cashify base slug, the RAM that makes it this phone).
+# "iPhone SE 2020" is Cashify's "used-apple-iphone-se-3-gb-…" (the 2 GB pages are the 1st SE).
+MODEL_ALIASES: dict[str, tuple[str, Optional[float]]] = {
+    "apple-iphone-se-2020": ("apple-iphone-se", 3),
+    "apple-iphone-se-2nd-generation": ("apple-iphone-se", 3),
+    "apple-iphone-17-air": ("apple-iphone-air", None),
+}
+
 
 def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower().replace("+", " plus ")).strip("-")
@@ -126,6 +135,11 @@ class CashifySitemap:
         """Exact model only ('Galaxy S24' never becomes 'Galaxy S24 FE'), then the same size.
         A size page under any spelling (e.g. '...-s24-ultra-5g-12-gb-256-gb') wins over a model page."""
         bases = self._bases(brand, model)
+        b, m = slug(brand), slug(model)
+        alias = MODEL_ALIASES.get(m if b and m.startswith(f"{b}-") else f"{b}-{m}")
+        if alias:
+            bases = [f"{PREFIX}{alias[0]}"]
+            ram_gb = ram_gb or alias[1]
         other_ram = False
         for base in bases:
             pages = self.sizes.get(base, [])
