@@ -82,6 +82,8 @@ class CrawlerConfig:
     # MIN_FREE_MEMORY_MB (0 = never).
     low_memory: bool = False
     min_free_memory_mb: int = 0
+    # Phone Club list: start a fresh browser every N sizes (0 = one browser for the whole run).
+    browser_restart_every: int = 0
 
 
 def load_config() -> CrawlerConfig:
@@ -139,6 +141,7 @@ def load_config() -> CrawlerConfig:
         catalogue_source=_catalogue_source(os.getenv("CATALOGUE_SOURCE")),
         low_memory=_parse_bool(os.getenv("LOW_MEMORY"), default=False),
         min_free_memory_mb=_parse_int(os.getenv("MIN_FREE_MEMORY_MB"), default=0, min_value=0),
+        browser_restart_every=_parse_int(os.getenv("BROWSER_RESTART_EVERY"), default=0, min_value=0),
         phoneclub_models_collection=(
             os.getenv("PHONECLUB_MODELS_COLLECTION", "sellmodels").strip() or "sellmodels"
         ),

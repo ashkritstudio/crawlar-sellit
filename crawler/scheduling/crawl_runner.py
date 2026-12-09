@@ -421,13 +421,15 @@ class CashifyCrawlRunner:
         items: list[dict[str, Any]],
         completed_keys: set[str],
     ) -> str:
-        """Phone Club list: open each size's Cashify page directly (one page load per price)."""
+        """Phone Club list: open each size's Cashify page directly (one page load per price).
+
+        The browser is restarted every BROWSER_RESTART_EVERY sizes (a long session grows until a
+        small server runs out of memory), and sizes that fail are tried once more at the end in
+        a fresh browser."""
         job_id: ObjectId = job["_id"]
         competitor: str = job["competitor"]
         total_phones = len(items)
         todo = [i for i in items if i["variantKey"] not in completed_keys]
-        if not todo:
-            return "COMPLETED"
 
         for item in [i for i in todo if not i.get("pageHref")]:
             self._record_non_success(
@@ -439,9 +441,32 @@ class CashifyCrawlRunner:
                 total_phones=total_phones,
             )
         todo = [i for i in todo if i.get("pageHref")]
-        if not todo:
-            return "COMPLETED"
+        every = self.config.browser_restart_every or len(todo) or 1
 
+        again: list[dict[str, Any]] = []
+        for start in range(0, len(todo), every):
+            outcome = self._direct_batch(job_id, competitor, todo[start : start + every], False, again, total_phones)
+            if outcome:
+                return outcome
+
+        if again:
+            self.logger.info("Trying the sizes that failed once more", sizes=len(again))
+        for start in range(0, len(again), every):
+            outcome = self._direct_batch(job_id, competitor, again[start : start + every], True, [], total_phones)
+            if outcome:
+                return outcome
+        return "COMPLETED"
+
+    def _direct_batch(
+        self,
+        job_id: ObjectId,
+        competitor: str,
+        batch: list[dict[str, Any]],
+        last_try: bool,
+        again: list[dict[str, Any]],
+        total_phones: int,
+    ) -> Optional[str]:
+        """Prices one batch of sizes in its own browser; returns an interrupt reason or None."""
         with BrowserSession(
             config=self.config,
             logger=self.logger,
@@ -454,9 +479,10 @@ class CashifyCrawlRunner:
                 capture_step_screenshots=False,
             )
             extractor = CashifyPriceExtractor(config=self.config, logger=self.logger)
-
-            def attempt(item: dict[str, Any], last_try: bool) -> bool:
-                """True when the size is finished (saved); False to try it again later."""
+            for item in batch:
+                interrupt = self._check_interrupt(job_id, competitor)
+                if interrupt:
+                    return interrupt
                 self.coordinator.update_current_item(
                     job_id=job_id,
                     brand=item["brand"],
@@ -478,41 +504,33 @@ class CashifyCrawlRunner:
                         competitor=competitor,
                     )
                     if result["status"] == "FAILED" and not last_try:
-                        return False  # e.g. the price did not show in time: once more at the end
+                        again.append(item)  # e.g. the price did not show in time
+                        continue
                     self._save_result(job_id, competitor, item, result, total_phones)
-                    return True
                 except Exception as err:
                     if "Access control detected" in str(err):
                         raise
                     if not isinstance(err, LookupError) and not last_try:
-                        return False  # e.g. a page timeout: once more at the end
+                        self.logger.warning(
+                            "Size failed; trying it again at the end",
+                            model=item["model"],
+                            storage=item["storage"],
+                            error=(str(err) or type(err).__name__)[:300],
+                        )
+                        again.append(item)
+                        if page.is_closed():
+                            again.extend(i for i in batch[batch.index(item) + 1 :])
+                            return None  # the browser died: the rest of this batch waits too
+                        continue
                     self._record_non_success(
                         job_id=job_id,
                         competitor=competitor,
                         item=item,
                         status="UNAVAILABLE" if isinstance(err, LookupError) else "FAILED",
-                        error_message=str(err),
+                        error_message=str(err) or type(err).__name__,
                         total_phones=total_phones,
                     )
-                    return True
-
-            again: list[dict[str, Any]] = []
-            for item in todo:
-                interrupt = self._check_interrupt(job_id, competitor)
-                if interrupt:
-                    return interrupt
-                if not attempt(item, last_try=False):
-                    again.append(item)
-
-            if again:
-                self.logger.info("Trying the sizes that failed once more", sizes=len(again))
-            for item in again:
-                interrupt = self._check_interrupt(job_id, competitor)
-                if interrupt:
-                    return interrupt
-                attempt(item, last_try=True)
-
-        return "COMPLETED"
+        return None
 
     def _record_non_success(
         self,
