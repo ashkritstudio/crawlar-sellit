@@ -114,3 +114,10 @@ def test_phones_cashify_names_differently():
     ])
     assert s.resolve("Apple", "iPhone SE 2020", 64).href == f"{P}apple-iphone-se-3-gb-64-gb"
     assert s.resolve("Apple", "iPhone 17 Air", 256).href == f"{P}apple-iphone-air-12-gb-256-gb"
+
+
+def test_model_filter_checks_one_phone_only():
+    col = FakeCollection([])
+    load_phoneclub_catalogue({"sellmodels": col}, sitemap(), "Cashify", brand_filter="Apple", model_filter="iPhone 13 (5G)")
+    rx = col.query["name"]
+    assert rx.match("iphone 13 (5g)") and not rx.match("iPhone 13 (5G) Pro") and not rx.match("iPhone 13")

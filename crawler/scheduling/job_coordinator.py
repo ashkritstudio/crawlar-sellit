@@ -220,6 +220,7 @@ class MongoJobCoordinator:
         competitor: str,
         triggered_by: str = "cli_manual",
         brand_filter: Optional[str] = None,
+        model_filter: Optional[str] = None,
     ) -> tuple[Optional[ObjectId], bool]:
         active = self.has_active_or_paused_job(competitor)
         if active is not None:
@@ -236,6 +237,7 @@ class MongoJobCoordinator:
                 "triggerType": "MANUAL",
                 "triggeredBy": triggered_by,
                 "brandFilter": brand_filter.strip() if brand_filter else None,
+                "modelFilter": model_filter.strip() if model_filter else None,
                 "totalPhones": 0,
                 "processedPhones": 0,
                 "successful": 0,

@@ -40,10 +40,14 @@ def load_phoneclub_catalogue(
     competitor: str,
     brand_filter: Optional[str] = None,
     collection: str = "sellmodels",
+    model_filter: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     query: dict[str, Any] = {"isActive": {"$ne": False}, "deviceType": "mobile"}
     if brand_filter:
         query["brand"] = re.compile(f"^{re.escape(brand_filter.strip())}$", re.I)
+    # One model only ("Check prices now" for a single phone in Sell it admin).
+    if model_filter:
+        query["name"] = re.compile(f"^{re.escape(model_filter.strip())}$", re.I)
 
     items: list[dict[str, Any]] = []
     models = db[collection].find(query, {"brand": 1, "name": 1, "variants": 1}).sort(

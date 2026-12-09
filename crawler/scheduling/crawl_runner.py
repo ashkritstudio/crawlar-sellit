@@ -75,7 +75,10 @@ class CashifyCrawlRunner:
         time.sleep(random.randint(low, high) / 1000.0)
 
     def _load_active_catalogue(
-        self, competitor: str, brand_filter: Optional[str] = None
+        self,
+        competitor: str,
+        brand_filter: Optional[str] = None,
+        model_filter: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         if self._catalogue_loader is not None:
             return self._catalogue_loader(competitor, brand_filter)
@@ -87,6 +90,7 @@ class CashifyCrawlRunner:
                 competitor=competitor,
                 brand_filter=brand_filter,
                 collection=self.config.phoneclub_models_collection,
+                model_filter=model_filter,
             )
             self.logger.info(
                 "Loaded Phone Club models to crawl",
@@ -586,9 +590,10 @@ class CashifyCrawlRunner:
         job_id: ObjectId = job["_id"]
         competitor: str = job["competitor"]
         brand_filter: Optional[str] = job.get("brandFilter")
+        model_filter: Optional[str] = job.get("modelFilter")
 
         try:
-            items = self._load_active_catalogue(competitor, brand_filter)
+            items = self._load_active_catalogue(competitor, brand_filter, model_filter)
             completed_keys = self.coordinator.get_completed_variant_keys(job_id)
             self.coordinator.initialize_job_total(
                 job_id=job_id,

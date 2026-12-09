@@ -39,6 +39,16 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional brand filter when testing with --run-once (e.g. Apple).",
     )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Optional model name with --run-once (Phone Club catalogue only, e.g. 'iPhone 13').",
+    )
+    parser.add_argument(
+        "--triggered-by",
+        default="worker_cli_run_once",
+        help="Who started the run, saved on the crawl job (e.g. nightly, admin:<request id>).",
+    )
     return parser.parse_args()
 
 
@@ -140,17 +150,20 @@ def main() -> int:
         if args.run_once:
             job_id, created = coordinator.enqueue_manual_job(
                 competitor=config.competitor_name,
-                triggered_by="worker_cli_run_once",
+                triggered_by=args.triggered_by,
                 brand_filter=args.brand,
+                model_filter=args.model,
             )
             logger.info(
                 "Worker run-once triggered",
                 job_id=str(job_id),
                 newly_queued=created,
                 brand_filter=args.brand,
+                model_filter=args.model,
             )
             outcome = scheduler_service.process_next_pending_job()
-            print(json.dumps({"jobId": str(job_id), "outcome": outcome}, indent=2))
+            # newlyQueued false: an unfinished earlier run was continued instead of this one.
+            print(json.dumps({"jobId": str(job_id), "outcome": outcome, "newlyQueued": created}, indent=2))
             # INTERRUPTED_FOR_RESUME: stopped at a checkpoint (low memory / shutdown); next run resumes.
             return 0 if outcome in {"COMPLETED", "PAUSED", "CANCELLED", "INTERRUPTED_FOR_RESUME"} else 1
 
