@@ -151,7 +151,8 @@ def main() -> int:
             )
             outcome = scheduler_service.process_next_pending_job()
             print(json.dumps({"jobId": str(job_id), "outcome": outcome}, indent=2))
-            return 0 if outcome in {"COMPLETED", "PAUSED", "CANCELLED"} else 1
+            # INTERRUPTED_FOR_RESUME: stopped at a checkpoint (low memory / shutdown); next run resumes.
+            return 0 if outcome in {"COMPLETED", "PAUSED", "CANCELLED", "INTERRUPTED_FOR_RESUME"} else 1
 
         if args.process_queue_once:
             outcome = scheduler_service.process_next_pending_job()

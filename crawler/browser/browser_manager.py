@@ -17,6 +17,16 @@ from config import CrawlerConfig
 from logger import StructuredLogger
 
 
+
+HEAVY_RESOURCES = {"image", "media", "font"}
+LOW_MEMORY_ARGS = [
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--renderer-process-limit=1",
+    "--js-flags=--max-old-space-size=256",
+]
+
 class BrowserSession:
     """Manages Playwright Chromium lifecycle, tracing, error screenshots, and safe shutdown."""
 
@@ -53,9 +63,11 @@ class BrowserSession:
         )
 
         self._playwright = sync_playwright().start()
+        low_memory = getattr(self.config, "low_memory", False)
         self._browser = self._playwright.chromium.launch(
             headless=self.config.headless,
             slow_mo=self.config.slow_mo_ms,
+            args=LOW_MEMORY_ARGS if low_memory else [],
         )
 
         self._context = self._browser.new_context(
@@ -73,6 +85,16 @@ class BrowserSession:
             self._context.tracing.start(screenshots=True, snapshots=True, sources=True)
             self._tracing_active = True
             self.logger.info("Playwright tracing started")
+
+        if low_memory:
+            # Prices are text: skip pictures, fonts and video (less memory and data).
+            self._context.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.resource_type in HEAVY_RESOURCES
+                else route.continue_(),
+            )
+            self.logger.info("Low-memory mode: pictures, fonts and media are not loaded")
 
         self._page = self._context.new_page()
         return self._page

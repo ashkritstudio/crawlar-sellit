@@ -19,6 +19,7 @@ from competitors.base_adapter import (
     ModelOption,
     StorageOption,
 )
+from competitors.cashify_sitemap import CashifySitemap
 from config import CrawlerConfig
 from logger import StructuredLogger
 
@@ -343,11 +344,45 @@ class CashifyAdapter(BaseCompetitorAdapter):
         self._maybe_screenshot(f"step4_model_{matched.name}")
         return matched
 
+    _sitemap: Optional[CashifySitemap] = None  # shared: loaded once per process
+
+    @classmethod
+    def sitemap(cls) -> CashifySitemap:
+        if cls._sitemap is None:
+            cls._sitemap = CashifySitemap().load()
+        return cls._sitemap
+
+    def _find_model_in_sitemap(self, model_name: str) -> Optional[ModelOption]:
+        """A brand page only lists its popular phones (Samsung shows no Galaxy S24), so
+        models missing there are looked up in Cashify's public sitemap and opened directly."""
+        try:
+            found = self.sitemap().resolve(self.current_brand or "", model_name, None)
+        except Exception as exc:  # noqa: BLE001 - best effort fallback
+            self.logger.warning("Could not read Cashify sitemap", error=str(exc))
+            return None
+        return ModelOption(name=model_name, href=found.href) if found else None
+
+    def open_model_page(self, matched: ModelOption) -> ModelOption:
+        self.logger.info("Opening model page from sitemap", model=matched.name, href=matched.href)
+        self.page.goto(
+            f"https://www.cashify.in{matched.href}",
+            wait_until="domcontentloaded",
+            timeout=self.config.nav_timeout_ms,
+        )
+        wait_for_page_ready(self.page, timeout_ms=self.config.nav_timeout_ms, logger=self.logger)
+        self._check_access_block(f"model_{matched.name}")
+        self.current_model = matched.name
+        self._maybe_screenshot(f"step4_model_{matched.name}")
+        return matched
+
     def select_model(self, model_name: str) -> ModelOption:
         models = self.discover_models()
         matched = self._match_model(models, model_name)
 
         if matched is None or not matched.href:
+            from_sitemap = self._find_model_in_sitemap(model_name)
+            if from_sitemap is not None:
+                return self.open_model_page(from_sitemap)
             sample = [m.name for m in models[:15]]
             raise LookupError(
                 f"Model '{model_name}' not found under brand '{self.current_brand}'. "

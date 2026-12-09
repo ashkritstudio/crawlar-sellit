@@ -13,10 +13,25 @@ from competitors.cashify_adapter import CashifyAdapter
 from config import CrawlerConfig
 from database.catalogue_repo import MongoCatalogueRepository
 from database.mongo_price_repo import MongoPriceRepository
+from competitors.base_adapter import ModelOption
 from discovery.catalogue_discoverer import CatalogueDiscoverer
+from discovery.phoneclub_catalogue import load_phoneclub_catalogue
 from extraction.price_extractor import CashifyPriceExtractor
 from logger import StructuredLogger
 from scheduling.job_coordinator import MongoJobCoordinator
+
+
+
+def available_memory_mb() -> Optional[int]:
+    """MemAvailable from /proc/meminfo (Linux); None elsewhere."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        return None
+    return None
 
 
 class CashifyCrawlRunner:
@@ -64,6 +79,21 @@ class CashifyCrawlRunner:
     ) -> list[dict[str, Any]]:
         if self._catalogue_loader is not None:
             return self._catalogue_loader(competitor, brand_filter)
+
+        if self.config.catalogue_source == "phoneclub":
+            items = load_phoneclub_catalogue(
+                db=self.price_repo.db,
+                sitemap=CashifyAdapter.sitemap(),
+                competitor=competitor,
+                brand_filter=brand_filter,
+                collection=self.config.phoneclub_models_collection,
+            )
+            self.logger.info(
+                "Loaded Phone Club models to crawl",
+                sizes=len(items),
+                on_cashify=sum(1 for i in items if i.get("pageHref")),
+            )
+            return items
 
         catalogue_col = self.price_repo.db["catalogue"]
         query: dict[str, Any] = {"competitor": competitor, "active": True}
@@ -121,6 +151,14 @@ class CashifyCrawlRunner:
 
     def _check_interrupt(self, job_id: ObjectId, competitor: str) -> Optional[str]:
         """Returns 'PAUSE' or 'CANCEL' if execution should stop gracefully before next item."""
+        free_mb = available_memory_mb()
+        if self.config.min_free_memory_mb and free_mb is not None and free_mb < self.config.min_free_memory_mb:
+            self.logger.warning(
+                "Free memory is low; stopping and resuming next run",
+                free_mb=free_mb,
+                min_free_mb=self.config.min_free_memory_mb,
+            )
+            return "LOW_MEMORY"
         if self.stop_event.is_set():
             # On worker SIGTERM/SIGINT, keep job status as RUNNING (or release lease) so
             # restarted worker automatically picks up incomplete work from checkpoint!
@@ -137,6 +175,9 @@ class CashifyCrawlRunner:
         items: list[dict[str, Any]],
         completed_keys: set[str],
     ) -> str:
+        if any("pageKind" in item for item in items):
+            return self._execute_direct_crawl(job, items, completed_keys)
+
         job_id: ObjectId = job["_id"]
         competitor: str = job["competitor"]
         total_phones = len(items)
@@ -259,54 +300,7 @@ class CashifyCrawlRunner:
                                 competitor=competitor,
                             )
 
-                            status = result["status"]
-                            if status == "SKIPPED_BLOCKED":
-                                raise RuntimeError(
-                                    f"Access control detected during extraction: {result.get('reason')}"
-                                )
-
-                            self.price_repo.save_latest_price(
-                                competitor=competitor,
-                                brand=brand_name,
-                                model=model_name,
-                                storage=storage_display,
-                                status=status,
-                                upto_price=result.get("uptoPrice"),
-                                source_url=result.get("sourceUrl"),
-                                checked_at=result.get("checkedAt"),
-                                crawl_job_id=job_id,
-                                error_message=result.get("reason"),
-                            )
-                            log_level = (
-                                "INFO"
-                                if status == "SUCCESS"
-                                else ("WARN" if status == "EXTRA_QUESTION_STOPPED" else "ERROR")
-                            )
-                            self.price_repo.save_crawl_log(
-                                crawl_job_id=job_id,
-                                competitor=competitor,
-                                level=log_level,
-                                message=(
-                                    f"Extracted {status}"
-                                    + (
-                                        f": ₹{result.get('uptoPrice')}"
-                                        if status == "SUCCESS"
-                                        else f": {result.get('reason')}"
-                                    )
-                                ),
-                                brand=brand_name,
-                                model=model_name,
-                                storage=storage_display,
-                                scan_status=status,
-                                metadata={"sourceUrl": result.get("sourceUrl")},
-                            )
-                            self.coordinator.record_item_completion(
-                                job_id=job_id,
-                                competitor=competitor,
-                                variant_key=v_key,
-                                outcome_status=status,
-                                total_phones=total_phones,
-                            )
+                            self._save_result(job_id, competitor, variant, result, total_phones)
 
                         except Exception as var_err:
                             if "Access control detected" in str(var_err):
@@ -348,6 +342,147 @@ class CashifyCrawlRunner:
                     except Exception:
                         adapter.open_homepage()
                         adapter.open_sell_phone()
+
+        return "COMPLETED"
+
+    def _save_result(
+        self,
+        job_id: ObjectId,
+        competitor: str,
+        item: dict[str, Any],
+        result: dict[str, Any],
+        total_phones: int,
+    ) -> None:
+        brand_name = item["brand"]
+        model_name = item["model"]
+        storage_display = item["storage"]
+        v_key = item["variantKey"]
+        status = result["status"]
+        if status == "SKIPPED_BLOCKED":
+            raise RuntimeError(
+                f"Access control detected during extraction: {result.get('reason')}"
+            )
+
+        self.price_repo.save_latest_price(
+            competitor=competitor,
+            brand=brand_name,
+            model=model_name,
+            storage=storage_display,
+            status=status,
+            upto_price=result.get("uptoPrice"),
+            source_url=result.get("sourceUrl"),
+            checked_at=result.get("checkedAt"),
+            crawl_job_id=job_id,
+            error_message=result.get("reason"),
+        )
+        log_level = (
+            "INFO"
+            if status == "SUCCESS"
+            else ("WARN" if status == "EXTRA_QUESTION_STOPPED" else "ERROR")
+        )
+        self.price_repo.save_crawl_log(
+            crawl_job_id=job_id,
+            competitor=competitor,
+            level=log_level,
+            message=(
+                f"Extracted {status}"
+                + (
+                    f": ₹{result.get('uptoPrice')}"
+                    if status == "SUCCESS"
+                    else f": {result.get('reason')}"
+                )
+            ),
+            brand=brand_name,
+            model=model_name,
+            storage=storage_display,
+            scan_status=status,
+            metadata={"sourceUrl": result.get("sourceUrl")},
+        )
+        self.coordinator.record_item_completion(
+            job_id=job_id,
+            competitor=competitor,
+            variant_key=v_key,
+            outcome_status=status,
+            total_phones=total_phones,
+        )
+
+    def _execute_direct_crawl(
+        self,
+        job: dict[str, Any],
+        items: list[dict[str, Any]],
+        completed_keys: set[str],
+    ) -> str:
+        """Phone Club list: open each size's Cashify page directly (one page load per price)."""
+        job_id: ObjectId = job["_id"]
+        competitor: str = job["competitor"]
+        total_phones = len(items)
+        todo = [i for i in items if i["variantKey"] not in completed_keys]
+        if not todo:
+            return "COMPLETED"
+
+        for item in [i for i in todo if not i.get("pageHref")]:
+            self._record_non_success(
+                job_id=job_id,
+                competitor=competitor,
+                item=item,
+                status="UNAVAILABLE",
+                error_message="Not on Cashify (no page for this model and size)",
+                total_phones=total_phones,
+            )
+        todo = [i for i in todo if i.get("pageHref")]
+        if not todo:
+            return "COMPLETED"
+
+        with BrowserSession(
+            config=self.config,
+            logger=self.logger,
+            session_name=f"crawl_job_{str(job_id)}",
+        ) as page:
+            adapter = CashifyAdapter(
+                page=page,
+                config=self.config,
+                logger=self.logger,
+                capture_step_screenshots=False,
+            )
+            extractor = CashifyPriceExtractor(config=self.config, logger=self.logger)
+
+            for item in todo:
+                interrupt = self._check_interrupt(job_id, competitor)
+                if interrupt:
+                    return interrupt
+
+                self.coordinator.update_current_item(
+                    job_id=job_id,
+                    brand=item["brand"],
+                    model=item["model"],
+                    storage=item["storage"],
+                    variant_key=item["variantKey"],
+                )
+                try:
+                    self._human_delay()
+                    adapter.current_brand = item["brand"]
+                    adapter.open_model_page(ModelOption(name=item["model"], href=item["pageHref"]))
+                    if item["pageKind"] == "model":
+                        adapter.select_storage(item["rawVariantLabel"])
+                    result = extractor.extract(
+                        page=page,
+                        brand=item["brand"],
+                        model=item["model"],
+                        storage=item["storage"],
+                        competitor=competitor,
+                    )
+                    self._save_result(job_id, competitor, item, result, total_phones)
+                except Exception as err:
+                    if "Access control detected" in str(err):
+                        raise
+                    self._record_non_success(
+                        job_id=job_id,
+                        competitor=competitor,
+                        item=item,
+                        status="UNAVAILABLE" if isinstance(err, LookupError) else "FAILED",
+                        error_message=str(err),
+                        total_phones=total_phones,
+                    )
 
         return "COMPLETED"
 
@@ -430,14 +565,18 @@ class CashifyCrawlRunner:
                     job_id, competitor, "Job cancelled cleanly at checkpoint."
                 )
                 return "CANCELLED"
-            if outcome == "WORKER_SHUTDOWN":
+            if outcome in {"WORKER_SHUTDOWN", "LOW_MEMORY"}:
                 # Keep RUNNING so restarting worker reclaims & resumes from checkpoint,
                 # but release lease immediately so restart doesn't have to wait for TTL.
                 self.price_repo.save_crawl_log(
                     crawl_job_id=job_id,
                     competitor=competitor,
                     level="WARN",
-                    message="Worker received shutdown signal; releasing lease for safe resume on restart.",
+                    message=(
+                        "Free memory was low; stopped at a checkpoint and resumes next run."
+                        if outcome == "LOW_MEMORY"
+                        else "Worker received shutdown signal; releasing lease for safe resume on restart."
+                    ),
                 )
                 self.coordinator.release_worker_lease(competitor)
                 return "INTERRUPTED_FOR_RESUME"

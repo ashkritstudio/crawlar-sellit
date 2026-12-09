@@ -73,6 +73,15 @@ class CrawlerConfig:
     worker_lease_seconds: int = 120
     worker_heartbeat_interval_seconds: int = 15
     auto_discover_on_empty: bool = True
+    # "phoneclub": crawl Phone Club's own live models (collection below), opening each size's
+    # Cashify page directly. "cashify": the original discovered `catalogue` + click-through.
+    catalogue_source: str = "cashify"
+    phoneclub_models_collection: str = "sellmodels"
+    # Small servers (e.g. 1 GB): Chromium skips pictures, fonts and video (prices are text) and
+    # keeps one page process; the run pauses (and resumes next time) when free memory drops below
+    # MIN_FREE_MEMORY_MB (0 = never).
+    low_memory: bool = False
+    min_free_memory_mb: int = 0
 
 
 def load_config() -> CrawlerConfig:
@@ -127,4 +136,17 @@ def load_config() -> CrawlerConfig:
         auto_discover_on_empty=_parse_bool(
             os.getenv("AUTO_DISCOVER_ON_EMPTY"), default=True
         ),
+        catalogue_source=_catalogue_source(os.getenv("CATALOGUE_SOURCE")),
+        low_memory=_parse_bool(os.getenv("LOW_MEMORY"), default=False),
+        min_free_memory_mb=_parse_int(os.getenv("MIN_FREE_MEMORY_MB"), default=0, min_value=0),
+        phoneclub_models_collection=(
+            os.getenv("PHONECLUB_MODELS_COLLECTION", "sellmodels").strip() or "sellmodels"
+        ),
     )
+
+
+def _catalogue_source(value: str | None) -> str:
+    source = (value or "cashify").strip().lower()
+    if source not in {"cashify", "phoneclub"}:
+        raise ValueError(f"CATALOGUE_SOURCE must be 'cashify' or 'phoneclub', got {value!r}")
+    return source
