@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import threading
@@ -148,6 +149,17 @@ def main() -> int:
 
     try:
         if args.run_once:
+            # BBK / CFP first (plain HTTP, light); whatever happens there, Cashify still runs.
+            if os.getenv("LIGHT_SITES", "").strip():
+                try:
+                    from light_run import run as run_light, site_names
+
+                    run_light(
+                        site_names(os.getenv("LIGHT_SITES")), price_repo, logger, args.triggered_by,
+                        args.brand, args.model, config.phoneclub_models_collection,
+                    )
+                except Exception as err:  # noqa: BLE001
+                    logger.error("BBK / CFP price check could not run", error=str(err)[:300])
             job_id, created = coordinator.enqueue_manual_job(
                 competitor=config.competitor_name,
                 triggered_by=args.triggered_by,
