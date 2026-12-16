@@ -43,6 +43,8 @@ def test_resolves_exact_model_and_size_page():
 
 def test_brand_alias_and_ram_choice():
     s = sitemap()
+    s.add_paths([f"{P}Oneplus-11-5g-16-gb-256-gb"])  # as Cashify writes it
+    assert s.resolve("OnePlus", "OnePlus 11", 256).href == f"{P}Oneplus-11-5g-16-gb-256-gb"
     assert s.resolve("Redmi", "Redmi Note 13", 128, 8).href.endswith("note-13-8-gb-128-gb")
     picked = s.resolve("Xiaomi", "Redmi Note 13", 128)
     assert picked.href.endswith("6-gb-128-gb") and "smallest" in picked.note
@@ -50,7 +52,9 @@ def test_brand_alias_and_ram_choice():
 
 def test_other_ram_or_missing_size_is_not_matched():
     s = sitemap()
-    assert s.resolve("Apple", "iPhone 13", 128, 6) is None  # Cashify has 128 GB only with 4 GB RAM
+    assert s.resolve("Samsung", "Galaxy S24", 128, 12) is None  # Cashify has 128 GB only with 8 GB RAM
+    # iPhones have one RAM per model: a RAM typed wrong on our side ("8gb / 128gb") still finds it
+    assert s.resolve("Apple", "iPhone 13", 128, 6).href.endswith("iphone-13-4-gb-128-gb")
     assert s.resolve("Apple", "iPhone 14", 128, 6) is None
     only_model = s.resolve("OnePlus", "OnePlus 11", 256, 16)
     assert only_model.kind == "model" and only_model.href == f"{P}oneplus-11"

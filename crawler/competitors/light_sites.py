@@ -24,10 +24,17 @@ from competitors.cashify_sitemap import to_gb
 
 USER_AGENT = "Mozilla/5.0 (compatible; PriceCheck/1.0)"
 MIN_PRICE, MAX_PRICE = 300, 400_000
+DOWN = "its website is down"
+# A short page saying so, sometimes sent as if all were well (BBK, 16 Dec 2026: "Website is down.").
+_DOWN_PAGE = re.compile(r"\b(?:web)?site is (?:currently |temporarily )?(?:down|offline|unavailable)|under maintenance|service unavailable", re.I)
 
 
 class SiteBlocked(RuntimeError):
     """The site refuses us (403/429): stop, never push on."""
+
+
+class SiteDown(RuntimeError):
+    """The site is not working at all (error page, no answer)."""
 
 
 class SiteChanged(RuntimeError):
@@ -60,15 +67,22 @@ class Http:
             try:
                 req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT})
                 with self._opener.open(req, timeout=30) as res:
-                    return res.read(3_000_000).decode("utf-8", "replace")
+                    page = res.read(3_000_000).decode("utf-8", "replace")
+                if len(page) < 3000 and _DOWN_PAGE.search(page):
+                    if attempt == 2:
+                        raise SiteDown(DOWN)
+                    continue
+                return page
             except urllib.error.HTTPError as err:
                 if err.code in (401, 403, 429):
                     raise SiteBlocked(f"the site refused the request ({err.code})") from err
-                if attempt == 2 or err.code < 500:
+                if err.code < 500:
                     raise
-            except (urllib.error.URLError, TimeoutError, ConnectionError):
                 if attempt == 2:
-                    raise
+                    raise SiteDown(f"{DOWN} (error {err.code})") from err
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                if attempt == 2:
+                    raise SiteDown(f"{DOWN} (no answer)") from err
         raise AssertionError("unreachable")
 
 

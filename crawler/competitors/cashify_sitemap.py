@@ -109,7 +109,8 @@ class CashifySitemap:
                 continue
             ram = to_gb(m["ram"], m["ramu"]) if m["ram"] else None
             page = SizePage(path=path, ram_gb=ram, storage_gb=to_gb(m["sto"], m["stou"]))
-            self.sizes.setdefault(m["base"], []).append(page)
+            self.sizes.setdefault(m["base"].lower(), [])  # some links say "used-Oneplus-…"
+            self.sizes[m["base"].lower()].append(page)
 
     def _bases(self, brand: str, model: str) -> list[str]:
         b, m = slug(brand), slug(model)
@@ -139,7 +140,9 @@ class CashifySitemap:
         alias = MODEL_ALIASES.get(m if b and m.startswith(f"{b}-") else f"{b}-{m}")
         if alias:
             bases = [f"{PREFIX}{alias[0]}"]
-            ram_gb = ram_gb or alias[1]
+            ram_gb = alias[1] or None
+        elif b == "apple":
+            ram_gb = None  # one RAM per iPhone model: a RAM typed wrong on our side must not hide it
         other_ram = False
         for base in bases:
             pages = self.sizes.get(base, [])

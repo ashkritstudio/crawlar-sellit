@@ -10,6 +10,9 @@ from pymongo.errors import DuplicateKeyError
 from logger import StructuredLogger
 
 
+LOG_DAYS = 90
+
+
 def _parse_utc_timestamp(value: datetime | str | None) -> datetime:
     if value is None:
         return datetime.now(timezone.utc)
@@ -131,6 +134,8 @@ class MongoPriceRepository:
         self.crawl_logs.create_index(
             [("competitor", ASCENDING), ("level", ASCENDING), ("createdAt", DESCENDING)]
         )
+        # Old log lines go by themselves; prices, price history and the list of runs stay.
+        self.crawl_logs.create_index([("createdAt", ASCENDING)], expireAfterSeconds=LOG_DAYS * 86400)
         self.logger.info("MongoDB price & crawl indexes verified")
 
     def ensure_competitor(

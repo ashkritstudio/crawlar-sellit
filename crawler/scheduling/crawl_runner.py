@@ -10,6 +10,8 @@ from bson import ObjectId
 
 from browser.browser_manager import BrowserSession
 from competitors.cashify_adapter import CashifyAdapter
+from competitors.cashify_http import BASE, CashifyPages
+from competitors.light_sites import DOWN, SiteBlocked, SiteDown
 from config import CrawlerConfig
 from database.catalogue_repo import MongoCatalogueRepository
 from database.mongo_price_repo import MongoPriceRepository
@@ -20,6 +22,11 @@ from extraction.price_extractor import CashifyPriceExtractor
 from logger import StructuredLogger
 from scheduling.job_coordinator import MongoJobCoordinator
 
+
+
+# Plain HTTP: after this many sizes in a row without a price, the rest go to the browser (the page
+# changed), or the run stops (the site is down).
+HTTP_MAX_IN_A_ROW = 8
 
 
 def available_memory_mb() -> Optional[int]:
@@ -66,6 +73,7 @@ class CashifyCrawlRunner:
         self.stop_event = stop_event or threading.Event()
         self._catalogue_loader = catalogue_loader
         self._session_runner = session_runner
+        self._cashify_pages: Optional[CashifyPages] = None  # tests put a pretend site here
 
     def _human_delay(self) -> None:
         low = self.config.action_delay_min_ms
@@ -427,6 +435,7 @@ class CashifyCrawlRunner:
     ) -> str:
         """Phone Club list: open each size's Cashify page directly (one page load per price).
 
+        Prices are read over plain HTTP first (_http_pass); the browser opens only for the rest.
         The browser is restarted every BROWSER_RESTART_EVERY sizes (a long session grows until a
         small server runs out of memory), and sizes that fail are tried once more at the end in
         a fresh browser."""
@@ -445,6 +454,14 @@ class CashifyCrawlRunner:
                 total_phones=total_phones,
             )
         todo = [i for i in todo if i.get("pageHref")]
+        if self.config.cashify_http:
+            outcome, todo = self._http_pass(job_id, competitor, todo, total_phones)
+            if outcome:
+                return outcome
+        need, free = self.config.min_browser_memory_mb, available_memory_mb()
+        if todo and need and free is not None and free < need:
+            self.logger.warning("Too little free memory for the browser; resuming next run", free_mb=free, sizes=len(todo))
+            return "LOW_MEMORY"
         every = self.config.browser_restart_every or len(todo) or 1
 
         again: list[dict[str, Any]] = []
@@ -460,6 +477,56 @@ class CashifyCrawlRunner:
             if outcome:
                 return outcome
         return "COMPLETED"
+
+    def _http_pass(
+        self,
+        job_id: ObjectId,
+        competitor: str,
+        todo: list[dict[str, Any]],
+        total_phones: int,
+    ) -> tuple[Optional[str], list[dict[str, Any]]]:
+        """Prices over plain HTTP. Returns (interrupt reason or None, the sizes left for the browser)."""
+        pages = self._cashify_pages or CashifyPages()
+        # A model page needs its size picked on the page: browser only.
+        left = [i for i in todo if i["pageKind"] != "size"]
+        sizes = [i for i in todo if i["pageKind"] == "size"]
+        in_a_row = 0
+        for n, item in enumerate(sizes):
+            interrupt = self._check_interrupt(job_id, competitor)
+            if interrupt:
+                return interrupt, []
+            self.coordinator.update_current_item(
+                job_id=job_id, brand=item["brand"], model=item["model"],
+                storage=item["storage"], variant_key=item["variantKey"],
+            )
+            try:
+                price = pages.price(item)
+            except SiteBlocked as err:
+                # Refused: stop here. The browser is never used to get around it.
+                raise RuntimeError(f"Access control detected: {err}") from err
+            except Exception as err:  # noqa: BLE001 - this size goes to the browser
+                in_a_row += 1
+                left.append(item)
+                self.logger.info(
+                    "No price over HTTP; left for the browser",
+                    model=item["model"], storage=item["storage"], reason=(str(err) or type(err).__name__)[:200],
+                )
+                if in_a_row >= HTTP_MAX_IN_A_ROW:
+                    if isinstance(err, SiteDown):
+                        raise RuntimeError(DOWN) from err
+                    self.logger.warning("Cashify's pages look different; using the browser for the rest", sizes=len(sizes) - n - 1)
+                    left.extend(sizes[n + 1 :])
+                    break
+                continue
+            in_a_row = 0
+            result = {"status": "SUCCESS", "uptoPrice": price, "sourceUrl": f"{BASE}{item['pageHref']}"}
+            self._save_result(job_id, competitor, item, result, total_phones)
+            self.logger.info(
+                "Extracted verified Cashify Up To price",
+                brand=item["brand"], model=item["model"], storage=item["storage"], uptoPrice=price, via="http",
+            )
+        self.logger.info("Cashify prices over HTTP done", sizes=len(todo), left_for_browser=len(left))
+        return None, left
 
     def _direct_batch(
         self,

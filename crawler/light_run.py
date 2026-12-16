@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 from bson import ObjectId
 
 from competitors.cashify_sitemap import CashifySitemap
-from competitors.light_sites import LIGHT_SITES, Http, Offer, SiteBlocked, SiteChanged, pick
+from competitors.light_sites import LIGHT_SITES, Http, Offer, SiteBlocked, SiteChanged, SiteDown, pick
 from config import load_config
 from database.mongo_price_repo import MongoPriceRepository
 from discovery.phoneclub_catalogue import load_phoneclub_catalogue
@@ -103,6 +103,8 @@ def check_site(
                 in_a_row += 1
                 save(item, "FAILED", url=offer.url, why=(str(err) or type(err).__name__)[:300])
                 if in_a_row >= MAX_ERRORS_IN_A_ROW:
+                    if isinstance(err, SiteDown):
+                        raise
                     raise SiteChanged(f"{in_a_row} sizes in a row failed: {err}") from err
     except Exception as err:  # noqa: BLE001 - recorded on the job for the admin screen and alert
         status, error = "FAILED", (str(err) or type(err).__name__)[:300]

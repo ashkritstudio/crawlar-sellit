@@ -13,6 +13,7 @@ from database.mongo_price_repo import MongoPriceRepository
 from logger import get_logger
 from scheduling.crawl_runner import CashifyCrawlRunner
 from scheduling.job_coordinator import MongoJobCoordinator
+from scheduling.missed import missed_sites
 from scheduling.scheduler import CrawlerSchedulerService
 
 
@@ -49,6 +50,11 @@ def parse_args() -> argparse.Namespace:
         "--triggered-by",
         default="worker_cli_run_once",
         help="Who started the run, saved on the crawl job (e.g. nightly, admin:<request id>).",
+    )
+    parser.add_argument(
+        "--missed-only",
+        action="store_true",
+        help="With --run-once: check only the sites the last night did not price properly.",
     )
     return parser.parse_args()
 
@@ -150,16 +156,27 @@ def main() -> int:
     try:
         if args.run_once:
             # BBK / CFP first (plain HTTP, light); whatever happens there, Cashify still runs.
-            if os.getenv("LIGHT_SITES", "").strip():
+            light = os.getenv("LIGHT_SITES", "").strip()
+            if args.missed_only:
+                from light_run import site_names
+
+                sites = [*site_names(light), config.competitor_name]
+                missed = missed_sites(price_repo.crawl_jobs, sites)
+                logger.info("Sites the night missed", missed=missed)
+                light = ",".join(s for s in missed if s != config.competitor_name)
+                args.triggered_by = "nightly"
+            if light:
                 try:
                     from light_run import run as run_light, site_names
 
                     run_light(
-                        site_names(os.getenv("LIGHT_SITES")), price_repo, logger, args.triggered_by,
+                        site_names(light), price_repo, logger, args.triggered_by,
                         args.brand, args.model, config.phoneclub_models_collection,
                     )
                 except Exception as err:  # noqa: BLE001
                     logger.error("BBK / CFP price check could not run", error=str(err)[:300])
+            if args.missed_only and config.competitor_name not in missed:
+                return 0
             job_id, created = coordinator.enqueue_manual_job(
                 competitor=config.competitor_name,
                 triggered_by=args.triggered_by,
